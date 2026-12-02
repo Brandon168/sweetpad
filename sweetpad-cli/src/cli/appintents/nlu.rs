@@ -41,9 +41,12 @@ pub(super) struct LanguageModel {
 }
 
 impl LanguageModel {
+    /// `apps`: the app's name, then the `INAlternativeAppNames` synonyms in
+    /// `Info.plist` order. Xcode expands `${applicationName}` to each of them,
+    /// repeats included, innermost (after the phrase and its prefix).
     pub fn new(
         locale: &str,
-        app: &str,
+        apps: &[&str],
         metadata: &Value,
         expansions: &Expansions,
     ) -> Result<Self, String> {
@@ -65,10 +68,12 @@ impl LanguageModel {
                 .filter_map(|p| p["key"].as_str())
             {
                 for prefix in &expansions.prefixes {
-                    utterances.push(format!(
-                        "{prefix}{}",
-                        phrase.replace("${applicationName}", app)
-                    ));
+                    for app in apps {
+                        utterances.push(format!(
+                            "{prefix}{}",
+                            phrase.replace("${applicationName}", app)
+                        ));
+                    }
                 }
             }
             intents.push(Intent {
@@ -87,7 +92,7 @@ impl LanguageModel {
             negatives: expansions
                 .negatives
                 .iter()
-                .map(|p| p.replace("${applicationName}", app))
+                .flat_map(|p| apps.iter().map(|app| p.replace("${applicationName}", app)))
                 .collect(),
         })
     }
@@ -338,11 +343,46 @@ mod tests {
             "../../../fixtures/appintents/extract.actionsdata"
         ))
         .unwrap();
-        let language =
-            LanguageModel::new("en", "DataApp", &metadata, &Expansions::english().unwrap())
-                .unwrap();
+        let language = LanguageModel::new(
+            "en",
+            &["DataApp"],
+            &metadata,
+            &Expansions::english().unwrap(),
+        )
+        .unwrap();
         let (actual, _) = model("dev.sweetpad.DataApp", &language).unwrap();
         let expected = include_bytes!("../../../fixtures/appintents/DataApp.nlu");
         assert_eq!(content(&actual).unwrap(), content(expected).unwrap());
+    }
+
+    #[test]
+    fn app_name_synonyms_expand_every_phrase_and_negative_innermost() {
+        let metadata = json!({
+            "actions": {"Go": {"title": {"key": "Go"}}},
+            "autoShortcuts": [{"actionIdentifier": "Go", "phraseTemplates": [{"key": "Go in ${applicationName}"}]}],
+        });
+        let expansions = Expansions {
+            prefixes: vec![String::new(), "Siri ".into()],
+            negatives: vec!["open ${applicationName}".into()],
+        };
+        // Xcode keeps a synonym that repeats the app's name (Xcode 27.2, 27B52).
+        let language =
+            LanguageModel::new("en", &["Probe", "Probie", "Probe"], &metadata, &expansions)
+                .unwrap();
+        assert_eq!(
+            language.intents[0].utterances,
+            [
+                "Go in Probe",
+                "Go in Probie",
+                "Go in Probe",
+                "Siri Go in Probe",
+                "Siri Go in Probie",
+                "Siri Go in Probe"
+            ]
+        );
+        assert_eq!(
+            language.negatives,
+            ["open Probe", "open Probie", "open Probe"]
+        );
     }
 }

@@ -128,6 +128,7 @@ fn train(args: &Args, resources: &Path) -> Result<(), String> {
         if bundle.is_empty() {
             return Err("App Shortcuts require a bundle identifier".into());
         }
+        let synonyms = alternative_app_names(&args.plist)?;
         let resources: Option<Resources> = if resources.is_file() {
             let parsed: Resources =
                 serde_json::from_slice(&std::fs::read(resources).map_err(|e| e.to_string())?)
@@ -156,7 +157,10 @@ fn train(args: &Args, resources: &Path) -> Result<(), String> {
             } else {
                 return Err("localized App Shortcuts require appintents-phrases.json in the Darwin SDK; import the SDK from a 'sweetpad sdk export' made on a Mac".into());
             };
-            languages.push(LanguageModel::new(locale, app, &translated, &expansions)?);
+            let apps: Vec<&str> = std::iter::once(app)
+                .chain(synonyms.iter().map(String::as_str))
+                .collect();
+            languages.push(LanguageModel::new(locale, &apps, &translated, &expansions)?);
         }
     }
     write_outputs(args, &output, &temporary, bundle, &languages, localized)
@@ -237,6 +241,27 @@ fn localize(value: &mut Value, strings: &BTreeMap<String, String>) -> Result<(),
     Ok(())
 }
 
+/// `INAlternativeAppNames` in `Info.plist` order: each entry's
+/// `INAlternativeAppName`. Xcode trains App Shortcut phrases with every one of
+/// them as well as the app's name, so Siri matches "Do it in <synonym>".
+fn alternative_app_names(path: &Path) -> Result<Vec<String>, String> {
+    use crate::cli::property_list::{self, Plist};
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let info = property_list::read_info(&data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(Plist::Array(entries)) = property_list::get(&info, "INAlternativeAppNames") else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .iter()
+        .filter_map(|entry| property_list::string(entry, "INAlternativeAppName"))
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 pub(super) fn strings(path: &Path) -> Result<BTreeMap<String, String>, String> {
     if !path.is_file() {
         return Ok(BTreeMap::new());
@@ -311,6 +336,42 @@ mod tests {
                 .unwrap_err()
                 .contains("loses ${applicationName}")
         );
+    }
+
+    #[test]
+    fn training_adds_alternative_app_names_from_the_info_plist() {
+        let dir = TempDir::new("alternative-app-names");
+        let product = dir.join("App.app");
+        let metadata = product.join("Metadata.appintents");
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(
+            metadata.join("extract.actionsdata"),
+            include_bytes!("../../../fixtures/appintents/extract.actionsdata"),
+        )
+        .unwrap();
+        let plist = product.join("Info.plist");
+        std::fs::write(
+            &plist,
+            crate::cli::xml_plist::document(
+                "<dict><key>CFBundleName</key><string>Probe</string>\
+                 <key>INAlternativeAppNames</key><array>\
+                 <dict><key>INAlternativeAppName</key><string>Probie</string>\
+                 <key>INAlternativeAppNamePronunciationHint</key><string>pro bee</string></dict>\
+                 </array></dict>",
+            ),
+        )
+        .unwrap();
+        run(&product, &plist, "dev.probe").unwrap();
+        let model = nlu::read(&std::fs::read(metadata.join("nlu/nlu.lzfse")).unwrap()).unwrap();
+        let phrases: Vec<_> = model.intents.values().flatten().collect();
+        assert!(phrases.iter().any(|p| p.ends_with("Probie")));
+        assert_eq!(
+            phrases.iter().filter(|p| p.ends_with("Probie")).count(),
+            phrases.iter().filter(|p| p.ends_with("Probe")).count()
+        );
+        assert!(model.negatives.iter().any(|p| p.contains("Probie")));
+        let ssu = std::fs::read_to_string(metadata.join("root.ssu.yaml")).unwrap();
+        assert!(ssu.contains("Probie"));
     }
 
     #[test]
